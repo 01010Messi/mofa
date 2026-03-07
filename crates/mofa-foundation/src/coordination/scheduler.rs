@@ -43,6 +43,7 @@ pub struct PriorityScheduler {
     // Role-to-agent mapping
     agent_tasks: Arc<RwLock<HashMap<String, Vec<String>>>>, // Agent-to-task mapping
     task_priorities: Arc<RwLock<HashMap<String, TaskPriority>>>, // Task priority tracking
+    task_contents: Arc<RwLock<HashMap<String, TaskRequest>>>, // Original task payloads
 }
 
 impl PriorityScheduler {
@@ -55,6 +56,7 @@ impl PriorityScheduler {
             role_mapping: Arc::new(RwLock::new(HashMap::new())),
             agent_tasks: Arc::new(RwLock::new(HashMap::new())),
             task_priorities: Arc::new(RwLock::new(HashMap::new())),
+            task_contents: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -67,6 +69,10 @@ impl PriorityScheduler {
             submit_time: std::time::Instant::now(),
         };
         self.task_queue.write().await.push(priority_task);
+        self.task_contents
+            .write()
+            .await
+            .insert(task.task_id.clone(), task.clone());
         self.task_priorities
             .write()
             .await
@@ -171,15 +177,28 @@ impl PriorityScheduler {
                     // Re-enqueue the preempted task so it can be rescheduled
                     // to a different (or the same) agent in a future cycle.
                     if let Some(orig_priority) = task_priorities.remove(&low_priority_task_id) {
-                        let requeued = PriorityTask {
-                            priority: orig_priority.clone(),
-                            task: TaskRequest {
+                        let orig_task = self
+                            .task_contents
+                            .read()
+                            .await
+                            .get(&low_priority_task_id)
+                            .cloned();
+                        let requeued_task = match orig_task {
+                            Some(mut t) => {
+                                t.priority = orig_priority.clone();
+                                t
+                            }
+                            None => TaskRequest {
                                 task_id: low_priority_task_id.clone(),
-                                content: task.content.clone(),
+                                content: String::new(),
                                 priority: orig_priority.clone(),
                                 deadline: None,
                                 metadata: std::collections::HashMap::new(),
                             },
+                        };
+                        let requeued = PriorityTask {
+                            priority: orig_priority.clone(),
+                            task: requeued_task,
                             submit_time: std::time::Instant::now(),
                         };
                         task_queue.push(requeued);
@@ -294,15 +313,28 @@ impl PriorityScheduler {
                 // Re-enqueue the preempted task for rescheduling
                 if let Some(orig_priority) = task_priorities.remove(&low_priority_task_id) {
                     let mut task_queue = self.task_queue.write().await;
-                    let requeued = PriorityTask {
-                        priority: orig_priority.clone(),
-                        task: TaskRequest {
+                    let orig_task = self
+                        .task_contents
+                        .read()
+                        .await
+                        .get(&low_priority_task_id)
+                        .cloned();
+                    let requeued_task = match orig_task {
+                        Some(mut t) => {
+                            t.priority = orig_priority.clone();
+                            t
+                        }
+                        None => TaskRequest {
                             task_id: low_priority_task_id.clone(),
                             content: String::new(),
                             priority: orig_priority.clone(),
                             deadline: None,
                             metadata: std::collections::HashMap::new(),
                         },
+                    };
+                    let requeued = PriorityTask {
+                        priority: orig_priority.clone(),
+                        task: requeued_task,
                         submit_time: std::time::Instant::now(),
                     };
                     task_queue.push(requeued);
@@ -334,6 +366,7 @@ impl PriorityScheduler {
             // further purpose and would otherwise accumulate indefinitely.
             task_status.remove(task_id);
             task_priorities.remove(task_id);
+            self.task_contents.write().await.remove(task_id);
 
             // Remove completed task from agent's task list
             if let Some(tasks) = agent_tasks.get_mut(agent_id) {
@@ -360,7 +393,7 @@ mod tests {
     fn make_task(id: &str, priority: TaskPriority) -> TaskRequest {
         TaskRequest {
             task_id: id.to_string(),
-            content: "test".to_string(),
+            content: format!("payload-for-{id}"),
             priority,
             deadline: None,
             metadata: HashMap::new(),
@@ -614,6 +647,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Registers `agent_id` on the bus so the scheduler can reach it, and
+    /// returns a receiver for every message the scheduler sends it.
+    async fn register_worker(bus: &AgentBus, agent_id: &str) -> mofa_kernel::bus::MessageReceiver {
+        use mofa_kernel::agent::{AgentCapabilities, AgentMetadata, AgentState};
+        let metadata = AgentMetadata {
+            id: agent_id.to_string(),
+            name: agent_id.to_string(),
+            description: None,
+            version: None,
+            capabilities: AgentCapabilities::default(),
+            state: AgentState::Ready,
+        };
+        let mode = CommunicationMode::PointToPoint("scheduler".to_string());
+        bus.register_channel(&metadata, mode.clone()).await.unwrap();
+        bus.subscribe(agent_id, mode).await.unwrap()
+    }
+
+    /// End-to-end check of the preemption path inlined in `schedule()`.
+    ///
+    /// With a single worker, a Critical task must actually preempt the
+    /// running Low task. When the Low task is redispatched, the agent must
+    /// receive the Low task's own payload. Before the fix it received the
+    /// Critical task's payload under the Low task's id.
+    #[tokio::test]
+    async fn test_inline_preemption_redispatches_original_payload() {
+        let bus = Arc::new(AgentBus::new());
+        let mut inbox = register_worker(&bus, "agent-1").await;
+        let scheduler = PriorityScheduler::new(bus).await;
+        scheduler
+            .role_mapping
+            .write()
+            .await
+            .insert("worker".to_string(), vec!["agent-1".to_string()]);
+
+        let mut low = make_task("t-low", TaskPriority::Low);
+        low.content = "low-payload".to_string();
+        scheduler.submit_task(low).await.unwrap();
+
+        let mut critical = make_task("t-critical", TaskPriority::Critical);
+        critical.content = "critical-payload".to_string();
+        scheduler.submit_task(critical).await.unwrap();
+
+        // Collect every task the agent was asked to run, in order.
+        let mut dispatched = Vec::new();
+        let mut preempted = Vec::new();
+        while let Ok(Ok(msg)) = timeout(Duration::from_millis(200), inbox.recv()).await {
+            match msg {
+                AgentMessage::TaskRequest { task_id, content } => {
+                    dispatched.push((task_id, content))
+                }
+                AgentMessage::Event(AgentEvent::TaskPreempted(id)) => preempted.push(id),
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            preempted,
+            vec!["t-low".to_string()],
+            "t-low must be preempted"
+        );
+        let low_dispatches: Vec<_> = dispatched.iter().filter(|(id, _)| id == "t-low").collect();
+        assert_eq!(
+            low_dispatches.len(),
+            2,
+            "t-low should be dispatched once, then again after preemption: {dispatched:?}"
+        );
+        for (_, content) in low_dispatches {
+            assert_eq!(
+                content, "low-payload",
+                "preempted task must be redispatched with its own payload"
+            );
+        }
+    }
+
+    /// Direct check of `preempt_low_priority_task()`: the re-enqueued task
+    /// must carry its original content, deadline and metadata. Before the
+    /// fix it was rebuilt with an empty content string and no metadata.
+    #[tokio::test]
+    async fn test_preempt_low_priority_task_requeues_original_request() {
+        let bus = Arc::new(AgentBus::new());
+        let _inbox = register_worker(&bus, "agent-1").await;
+        let scheduler = PriorityScheduler::new(bus).await;
+        scheduler
+            .role_mapping
+            .write()
+            .await
+            .insert("worker".to_string(), vec!["agent-1".to_string()]);
+
+        let mut low = make_task("t-low", TaskPriority::Low);
+        low.content = "low-payload".to_string();
+        low.deadline = Some(Duration::from_secs(30));
+        low.metadata
+            .insert("tenant".to_string(), "acme".to_string());
+        scheduler.submit_task(low.clone()).await.unwrap();
+        assert_eq!(
+            scheduler.task_status.read().await.get("t-low"),
+            Some(&SchedulingStatus::Running)
+        );
+
+        let critical = make_task("t-critical", TaskPriority::Critical);
+        scheduler
+            .preempt_low_priority_task("agent-1", &critical)
+            .await
+            .unwrap();
+
+        let queue = scheduler.task_queue.read().await;
+        let requeued = queue
+            .iter()
+            .find(|pt| pt.task.task_id == "t-low")
+            .expect("preempted task must be back on the queue");
+        assert_eq!(requeued.task.content, low.content);
+        assert_eq!(requeued.task.deadline, low.deadline);
+        assert_eq!(requeued.task.metadata, low.metadata);
+        assert_eq!(requeued.task.priority, TaskPriority::Low);
     }
 
     /// Verifies that preempted tasks are re-enqueued and their priority
