@@ -670,6 +670,8 @@ impl ApiCallStore for PostgresStore {
     }
 
     async fn get_statistics(&self, filter: &QueryFilter) -> PersistenceResult<UsageStatistics> {
+        // total_price is NUMERIC and AVG() over an INTEGER column is NUMERIC,
+        // which sqlx cannot decode into f64, so both are cast explicitly.
         let mut sql = String::from(
             r#"
             SELECT
@@ -679,8 +681,8 @@ impl ApiCallStore for PostgresStore {
                 COALESCE(SUM(total_tokens), 0) as total_tokens,
                 COALESCE(SUM(prompt_tokens), 0) as total_prompt_tokens,
                 COALESCE(SUM(completion_tokens), 0) as total_completion_tokens,
-                SUM(total_price) as total_cost,
-                AVG(latency_ms) as avg_latency_ms,
+                SUM(total_price)::DOUBLE PRECISION as total_cost,
+                AVG(latency_ms)::DOUBLE PRECISION as avg_latency_ms,
                 AVG(tokens_per_second) as avg_tokens_per_second
             FROM entity_llm_api_call WHERE 1=1
             "#,
@@ -708,6 +710,14 @@ impl ApiCallStore for PostgresStore {
             param_count += 1;
             sql.push_str(&format!(" AND create_time <= ${}", param_count));
         }
+        if filter.status.is_some() {
+            param_count += 1;
+            sql.push_str(&format!(" AND status = ${}", param_count));
+        }
+        if filter.model_name.is_some() {
+            param_count += 1;
+            sql.push_str(&format!(" AND model_name = ${}", param_count));
+        }
 
         let mut query = sqlx::query(&sql);
 
@@ -726,22 +736,31 @@ impl ApiCallStore for PostgresStore {
         if let Some(end_time) = filter.end_time {
             query = query.bind(end_time);
         }
+        if let Some(status) = filter.status {
+            query = query.bind(status.to_string());
+        }
+        if let Some(ref model_name) = filter.model_name {
+            query = query.bind(model_name);
+        }
 
         let row = query
             .fetch_one(&self.pool)
             .await
             .map_err(|e| PersistenceError::Query(e.to_string()))?;
 
+        // A column that fails to decode is an error rather than a silent
+        // zero, so a type mismatch can't hide real usage.
+        let decode_err = |e: sqlx::Error| PersistenceError::Query(e.to_string());
         Ok(UsageStatistics {
-            total_calls: row.try_get("total_calls").unwrap_or(0),
-            success_count: row.try_get("success_count").unwrap_or(0),
-            failed_count: row.try_get("failed_count").unwrap_or(0),
-            total_tokens: row.try_get("total_tokens").unwrap_or(0),
-            total_prompt_tokens: row.try_get("total_prompt_tokens").unwrap_or(0),
-            total_completion_tokens: row.try_get("total_completion_tokens").unwrap_or(0),
-            total_cost: row.try_get("total_cost").ok(),
-            avg_latency_ms: row.try_get("avg_latency_ms").ok(),
-            avg_tokens_per_second: row.try_get("avg_tokens_per_second").ok(),
+            total_calls: row.try_get("total_calls").map_err(decode_err)?,
+            success_count: row.try_get("success_count").map_err(decode_err)?,
+            failed_count: row.try_get("failed_count").map_err(decode_err)?,
+            total_tokens: row.try_get("total_tokens").map_err(decode_err)?,
+            total_prompt_tokens: row.try_get("total_prompt_tokens").map_err(decode_err)?,
+            total_completion_tokens: row.try_get("total_completion_tokens").map_err(decode_err)?,
+            total_cost: row.try_get("total_cost").map_err(decode_err)?,
+            avg_latency_ms: row.try_get("avg_latency_ms").map_err(decode_err)?,
+            avg_tokens_per_second: row.try_get("avg_tokens_per_second").map_err(decode_err)?,
         })
     }
 
@@ -1231,5 +1250,167 @@ impl PersistenceStore for PostgresStore {
         self.pool.close().await;
         self.connected.store(false, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // These tests need a running PostgreSQL server. Run them with:
+    // MOFA_TEST_POSTGRES_URL=postgres://user:pass@127.0.0.1:5432/mofa_test \
+    //   cargo test -p mofa-foundation --features persistence-postgres -- --ignored postgres
+    async fn test_store() -> PostgresStore {
+        let url = std::env::var("MOFA_TEST_POSTGRES_URL")
+            .expect("set MOFA_TEST_POSTGRES_URL to run the PostgreSQL tests");
+        let store = PostgresStore::connect(&url).await.unwrap();
+        // Same column types as scripts/sql/migrations/postgres_init.sql.
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS entity_llm_api_call (
+                id UUID PRIMARY KEY,
+                chat_session_id UUID NOT NULL,
+                agent_id UUID NOT NULL,
+                user_id UUID NOT NULL,
+                tenant_id UUID NOT NULL,
+                request_message_id UUID NOT NULL,
+                response_message_id UUID NOT NULL,
+                model_name VARCHAR(100) NOT NULL,
+                status VARCHAR(20) DEFAULT 'success' NOT NULL,
+                error_message TEXT,
+                error_code VARCHAR(50),
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                prompt_tokens_details JSONB,
+                completion_tokens_details JSONB,
+                total_price NUMERIC(15, 10),
+                price_details JSONB,
+                latency_ms INTEGER,
+                time_to_first_token_ms INTEGER,
+                tokens_per_second DOUBLE PRECISION,
+                api_response_id VARCHAR(255),
+                create_time TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                update_time TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP NOT NULL
+            )
+            "#,
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        store
+    }
+
+    /// Saves four calls for one fresh user: three in the last hour (two
+    /// successes on different models and one failure) and one success from
+    /// two days ago. Returns the user id and the current time.
+    async fn seed_usage_calls(store: &PostgresStore) -> (Uuid, chrono::DateTime<chrono::Utc>) {
+        let user_id = Uuid::now_v7();
+        let tenant_id = Uuid::now_v7();
+        let agent_id = Uuid::now_v7();
+        let session_id = Uuid::now_v7();
+        let now = chrono::Utc::now();
+
+        let success = |model: &str, prompt: i32, completion: i32, minutes_ago: i64, price: f64| {
+            let request = now - chrono::Duration::minutes(minutes_ago);
+            LLMApiCall::success(
+                session_id,
+                agent_id,
+                user_id,
+                tenant_id,
+                Uuid::now_v7(),
+                Uuid::now_v7(),
+                model,
+                prompt,
+                completion,
+                request,
+                request + chrono::Duration::milliseconds(800),
+            )
+            .with_price(price, None)
+        };
+
+        let calls = vec![
+            success("gpt-4", 100, 50, 30, 0.5),
+            success("gpt-3.5", 10, 5, 20, 0.25),
+            LLMApiCall::failed(
+                session_id,
+                agent_id,
+                user_id,
+                tenant_id,
+                Uuid::now_v7(),
+                "gpt-4",
+                "upstream error",
+                None,
+                now - chrono::Duration::minutes(10),
+            ),
+            success("gpt-4", 1000, 500, 2 * 24 * 60, 2.0),
+        ];
+        for call in &calls {
+            store.save_api_call(call).await.unwrap();
+        }
+        (user_id, now)
+    }
+
+    async fn assert_usage_statistics(store: &PostgresStore) {
+        let (user_id, now) = seed_usage_calls(store).await;
+
+        let all = store
+            .get_statistics(&QueryFilter::new().user(user_id))
+            .await
+            .unwrap();
+        assert_eq!(all.total_calls, 4);
+        assert_eq!(all.success_count, 3);
+        assert_eq!(all.failed_count, 1);
+        assert_eq!(all.total_prompt_tokens, 1110);
+        assert_eq!(all.total_completion_tokens, 555);
+        assert_eq!(all.total_tokens, 1665);
+        let cost = all.total_cost.expect("total_cost should be reported");
+        assert!((cost - 2.75).abs() < 1e-9, "total_cost was {cost}");
+        assert!(
+            all.avg_latency_ms.is_some(),
+            "avg_latency_ms should be reported"
+        );
+        assert!(all.avg_tokens_per_second.is_some());
+
+        let last_hour = QueryFilter::new()
+            .user(user_id)
+            .time_range(now - chrono::Duration::hours(1), now);
+        let recent = store.get_statistics(&last_hour).await.unwrap();
+        assert_eq!(recent.total_calls, 3);
+        assert_eq!(recent.total_tokens, 165);
+        assert_eq!(store.query_api_calls(&last_hour).await.unwrap().len(), 3);
+
+        let failed = store
+            .get_statistics(
+                &QueryFilter::new()
+                    .user(user_id)
+                    .with_status(ApiCallStatus::Failed),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.total_calls, 1);
+        assert_eq!(failed.success_count, 0);
+
+        let small_model = store
+            .get_statistics(&QueryFilter::new().user(user_id).model("gpt-3.5"))
+            .await
+            .unwrap();
+        assert_eq!(small_model.total_calls, 1);
+        assert_eq!(small_model.total_tokens, 15);
+
+        let no_calls = store
+            .get_statistics(&QueryFilter::new().user(Uuid::now_v7()))
+            .await
+            .unwrap();
+        assert_eq!(no_calls.total_calls, 0);
+        assert_eq!(no_calls.total_tokens, 0);
+        assert!(no_calls.total_cost.is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires MOFA_TEST_POSTGRES_URL pointing at a PostgreSQL server"]
+    async fn postgres_usage_statistics_report_tokens_cost_and_respect_filters() {
+        let store = test_store().await;
+        assert_usage_statistics(&store).await;
     }
 }
