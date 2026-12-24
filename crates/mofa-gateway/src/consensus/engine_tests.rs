@@ -186,4 +186,116 @@ mod tests {
             "stale entry E5 from previous term must be truncated"
         );
     }
+
+    /// Build an engine over the redb file in `dir` with an election timeout
+    /// long enough that no election starts while a test runs.
+    fn engine_on_disk(node: &str, dir: &std::path::Path) -> ConsensusEngine {
+        let storage = Arc::new(RaftStorage::open(dir).unwrap());
+        let transport = Arc::new(InMemoryTransport::new());
+        let config = RaftConfig {
+            election_timeout_ms: (60_000, 60_001),
+            ..RaftConfig::default()
+        };
+        ConsensusEngine::new(NodeId::new(node), config, storage, transport)
+    }
+
+    /// A node that votes for one candidate and then restarts must not vote
+    /// for a different candidate in the same term (Raft §5.2: at most one
+    /// vote per term). Before term and votedFor were persisted, the restarted
+    /// node came back at term 0 with no vote and granted the second request.
+    #[tokio::test]
+    async fn test_vote_survives_restart() {
+        use crate::consensus::transport::RequestVoteRequest;
+        use crate::types::{LogIndex, Term};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let vote_request = |candidate: &str| RequestVoteRequest {
+            term: Term::new(5),
+            candidate_id: NodeId::new(candidate),
+            last_log_index: LogIndex::new(0),
+            last_log_term: Term::new(0),
+        };
+
+        {
+            let engine = engine_on_disk("follower-1", dir.path());
+            let resp = engine
+                .handle_request_vote(vote_request("candidate-a"))
+                .await
+                .unwrap();
+            assert!(resp.vote_granted);
+        }
+
+        // Restart from the same storage.
+        let engine = engine_on_disk("follower-1", dir.path());
+        engine.start().await.unwrap();
+        assert_eq!(engine.current_term().await, Term::new(5));
+
+        let resp = engine
+            .handle_request_vote(vote_request("candidate-b"))
+            .await
+            .unwrap();
+        engine.stop().await.unwrap();
+        assert!(!resp.vote_granted, "restarted node voted twice in term 5");
+    }
+
+    /// Entries a follower accepted, and the truncation of a conflicting
+    /// suffix, must still be there after a restart.
+    #[tokio::test]
+    async fn test_appended_and_truncated_log_survives_restart() {
+        use crate::consensus::transport::AppendEntriesRequest;
+        use crate::types::{LogEntry, LogIndex, Term};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let entry = |term: u64, index: u64| LogEntry {
+            term: Term::new(term),
+            index: LogIndex::new(index),
+            data: vec![index as u8],
+        };
+
+        {
+            let engine = engine_on_disk("follower-1", dir.path());
+            // Old leader at term 2 replicates entries 1-4.
+            let resp = engine
+                .handle_append_entries(AppendEntriesRequest {
+                    term: Term::new(2),
+                    leader_id: NodeId::new("old-leader"),
+                    prev_log_index: LogIndex::new(0),
+                    prev_log_term: Term::new(0),
+                    entries: vec![entry(1, 1), entry(1, 2), entry(2, 3), entry(2, 4)],
+                    leader_commit: LogIndex::new(0),
+                })
+                .await
+                .unwrap();
+            assert!(resp.success);
+
+            // New leader at term 3 overwrites from index 3 with one entry.
+            let resp = engine
+                .handle_append_entries(AppendEntriesRequest {
+                    term: Term::new(3),
+                    leader_id: NodeId::new("new-leader"),
+                    prev_log_index: LogIndex::new(2),
+                    prev_log_term: Term::new(1),
+                    entries: vec![entry(3, 3)],
+                    leader_commit: LogIndex::new(0),
+                })
+                .await
+                .unwrap();
+            assert!(resp.success);
+            assert_eq!(resp.last_log_index, LogIndex::new(3));
+        }
+
+        let storage = RaftStorage::open(dir.path()).unwrap();
+        assert_eq!(storage.load_term().unwrap(), Some(Term::new(3)));
+        let terms: Vec<u64> = storage
+            .load_all_log_entries()
+            .unwrap()
+            .iter()
+            .map(|e| e.term.0)
+            .collect();
+        assert_eq!(
+            terms,
+            vec![1, 1, 3],
+            "log on disk must match the follower's log after truncation"
+        );
+    }
 }

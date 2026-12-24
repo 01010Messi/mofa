@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc};
 use tokio::time::sleep;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// Configuration for the Raft consensus engine.
 #[derive(Debug, Clone)]
@@ -108,6 +108,7 @@ impl ConsensusEngine {
         let transport = Arc::clone(&self.transport);
         let last_heartbeat = Arc::clone(&self.last_heartbeat);
         let cluster_nodes = self.config.cluster_nodes.clone();
+        let storage = Arc::clone(&self.storage);
 
         tokio::spawn(async move {
             Self::raft_loop(
@@ -116,6 +117,7 @@ impl ConsensusEngine {
                 leader_state,
                 config,
                 transport,
+                storage,
                 last_heartbeat,
                 cluster_nodes,
                 &mut shutdown_rx,
@@ -134,6 +136,7 @@ impl ConsensusEngine {
         leader_state: Arc<RwLock<Option<LeaderState>>>,
         config: RaftConfig,
         transport: Arc<dyn RaftTransport>,
+        storage: Arc<RaftStorage>,
         last_heartbeat: Arc<RwLock<Option<Instant>>>,
         cluster_nodes: Vec<NodeId>,
         shutdown_rx: &mut mpsc::Receiver<()>,
@@ -159,6 +162,7 @@ impl ConsensusEngine {
                         &state,
                         &leader_state,
                         &transport,
+                        &storage,
                         &cluster_nodes,
                         &config,
                         shutdown_rx,
@@ -272,11 +276,13 @@ impl ConsensusEngine {
     }
 
     /// Candidate event loop (leader election).
+    #[allow(clippy::too_many_arguments)]
     async fn candidate_loop(
         node_id: &NodeId,
         state: &Arc<RwLock<RaftNodeState>>,
         leader_state: &Arc<RwLock<Option<LeaderState>>>,
         transport: &Arc<dyn RaftTransport>,
+        storage: &Arc<RaftStorage>,
         cluster_nodes: &[NodeId],
         config: &RaftConfig,
         shutdown_rx: &mut mpsc::Receiver<()>,
@@ -287,6 +293,18 @@ impl ConsensusEngine {
         s.current_term = s.current_term.increment();
         s.voted_for = Some(node_id.clone());
         let current_term = s.current_term;
+
+        // The new term and the vote for ourselves must be durable before we
+        // ask anyone for a vote, or a restart could let us vote twice in
+        // this term (Raft §5.2, Figure 2).
+        if let Err(e) = Self::persist_hard_state(storage, &s) {
+            error!(
+                "Candidate {} could not persist term {}, abandoning election: {}",
+                node_id, current_term, e
+            );
+            s.state = RaftState::Follower;
+            return;
+        }
         drop(s);
 
         info!(
@@ -370,6 +388,12 @@ impl ConsensusEngine {
                                 s.current_term = response.term;
                                 s.state = RaftState::Follower;
                                 s.voted_for = None;
+                                if let Err(e) = Self::persist_hard_state(storage, &s) {
+                                    error!(
+                                        "Node {} could not persist term {}: {}",
+                                        node_id, response.term, e
+                                    );
+                                }
                                 return;
                             }
 
@@ -586,6 +610,7 @@ impl ConsensusEngine {
         request: RequestVoteRequest,
     ) -> ConsensusResult<RequestVoteResponse> {
         let mut state = self.state.write().await;
+        let hard_state_before = (state.current_term, state.voted_for.clone());
 
         debug!(
             "Node {} received vote request from {} for term {}",
@@ -650,6 +675,12 @@ impl ConsensusEngine {
             );
         }
 
+        // Persist any term change and the vote before answering, so the vote
+        // survives a restart (Raft §5.2, Figure 2).
+        if (state.current_term, state.voted_for.clone()) != hard_state_before {
+            Self::persist_hard_state(&self.storage, &state)?;
+        }
+
         Ok(RequestVoteResponse {
             term: state.current_term,
             vote_granted,
@@ -662,6 +693,7 @@ impl ConsensusEngine {
         request: AppendEntriesRequest,
     ) -> ConsensusResult<AppendEntriesResponse> {
         let mut state = self.state.write().await;
+        let hard_state_before = (state.current_term, state.voted_for.clone());
 
         debug!(
             "Node {} received AppendEntries from {} for term {}",
@@ -723,6 +755,8 @@ impl ConsensusEngine {
             true // First entry, always consistent
         };
 
+        // 1-based index of the first log entry this request changed, if any.
+        let mut first_changed: Option<usize> = None;
         if success && !request.entries.is_empty() {
             let start_index = request.prev_log_index.0 as usize;
             for (i, entry) in request.entries.iter().enumerate() {
@@ -733,15 +767,27 @@ impl ConsensusEngine {
                         // truncate from here and append the rest (Raft §5.3).
                         state.log.truncate(log_index - 1);
                         state.log.extend(request.entries[i..].iter().cloned());
+                        first_changed = Some(log_index);
                         break;
                     }
                     // Terms match — entry already present, skip
                 } else {
                     // Past end of log — append remaining entries
                     state.log.extend(request.entries[i..].iter().cloned());
+                    first_changed = Some(log_index);
                     break;
                 }
             }
+        }
+
+        // Make the term, vote and any new entries durable before we
+        // acknowledge them to the leader (Raft Figure 2).
+        if (state.current_term, state.voted_for.clone()) != hard_state_before {
+            Self::persist_hard_state(&self.storage, &state)?;
+        }
+        if let Some(from) = first_changed {
+            self.storage
+                .replace_log_from(LogIndex::new(from as u64), &state.log[from - 1..])?;
         }
 
         // Update commit_index
@@ -786,7 +832,10 @@ impl ConsensusEngine {
                 .map_err(|e| ConsensusError::Internal(e.to_string()))?,
         };
 
-        // Append to local log
+        // Persist, then append to local log. The leader must not replicate
+        // (and so count towards commit) an entry it could lose on restart.
+        self.storage
+            .replace_log_from(entry.index, std::slice::from_ref(&entry))?;
         state.log.push(entry.clone());
         let log_index = entry.index;
         // Calculate prev_log_term and prev_log_index
@@ -1040,6 +1089,11 @@ impl ConsensusEngine {
             // Still return success - entry is in log, will be retried on next heartbeat
             Ok(())
         }
+    }
+
+    /// Write the node's current term and vote to stable storage.
+    fn persist_hard_state(storage: &RaftStorage, state: &RaftNodeState) -> ConsensusResult<()> {
+        storage.save_hard_state(state.current_term, state.voted_for.as_ref())
     }
 
     /// Load persistent state from storage.

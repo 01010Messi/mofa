@@ -178,6 +178,80 @@ impl RaftStorage {
         Ok(())
     }
 
+    /// Save the current term and voted-for candidate in one transaction.
+    ///
+    /// Raft requires both to be on stable storage before the node answers an
+    /// RPC or asks for votes, and writing them together means a crash can
+    /// never leave a vote recorded against the wrong term.
+    pub fn save_hard_state(&self, term: Term, voted_for: Option<&NodeId>) -> ConsensusResult<()> {
+        let term_value = bincode::serialize(&term.0)
+            .map_err(|e: bincode::Error| ConsensusError::Storage(e.to_string()))?;
+        let write_txn = self.db.begin_write().map_err(storage_err)?;
+        {
+            let mut table = write_txn.open_table(RAFT_TABLE).map_err(storage_err)?;
+            table
+                .insert("current_term", term_value.as_slice())
+                .map_err(storage_err)?;
+            match voted_for {
+                Some(id) => {
+                    let value = bincode::serialize(&id.0)
+                        .map_err(|e: bincode::Error| ConsensusError::Storage(e.to_string()))?;
+                    table
+                        .insert("voted_for", value.as_slice())
+                        .map_err(storage_err)?;
+                }
+                None => {
+                    table.remove("voted_for").map_err(storage_err)?;
+                }
+            }
+        }
+        write_txn.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
+    /// Replace the persisted log from `from_index` (1-based) onwards.
+    ///
+    /// Every stored entry with an index of `from_index` or higher is removed
+    /// and `entries` is written in its place, in one transaction. This covers
+    /// both appending new entries and truncating a conflicting suffix.
+    pub fn replace_log_from(
+        &self,
+        from_index: LogIndex,
+        entries: &[LogEntry],
+    ) -> ConsensusResult<()> {
+        let write_txn = self.db.begin_write().map_err(storage_err)?;
+        {
+            let mut table = write_txn.open_table(RAFT_TABLE).map_err(storage_err)?;
+
+            let mut stale_keys = Vec::new();
+            for item_result in table.iter().map_err(storage_err)? {
+                let (key, _) = item_result.map_err(storage_err)?;
+                if let Some(index) = key
+                    .value()
+                    .strip_prefix("log:")
+                    .and_then(|n| n.parse::<u64>().ok())
+                    && index >= from_index.0
+                {
+                    stale_keys.push(key.value().to_string());
+                }
+            }
+            for key in &stale_keys {
+                table.remove(key.as_str()).map_err(storage_err)?;
+            }
+
+            for entry in entries {
+                let key = format!("log:{}", entry.index.0);
+                let value = bincode::serialize(entry)
+                    .map_err(|e: bincode::Error| ConsensusError::Storage(e.to_string()))?;
+                table
+                    .insert(key.as_str(), value.as_slice())
+                    .map_err(storage_err)?;
+            }
+        }
+        write_txn.commit().map_err(storage_err)?;
+        Ok(())
+    }
+
     /// Load a log entry at the given index.
     pub fn load_log_entry(&self, index: LogIndex) -> ConsensusResult<Option<LogEntry>> {
         let key = format!("log:{}", index.0);
@@ -299,5 +373,51 @@ mod tests {
 
         let all = storage.load_all_log_entries().unwrap();
         assert_eq!(all.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_replace_log_from_truncates_suffix() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = RaftStorage::open(temp_dir.path()).unwrap();
+        let entry = |term: u64, index: u64| LogEntry {
+            term: Term::new(term),
+            index: LogIndex::new(index),
+            data: vec![index as u8],
+        };
+
+        // Indexes 1-12 so that "log:10".."log:12" sort before "log:2" as
+        // strings; truncation must compare indexes numerically.
+        let initial: Vec<LogEntry> = (1..=12).map(|i| entry(1, i)).collect();
+        storage
+            .replace_log_from(LogIndex::new(1), &initial)
+            .unwrap();
+        storage
+            .replace_log_from(LogIndex::new(3), &[entry(2, 3)])
+            .unwrap();
+
+        let entries = storage.load_all_log_entries().unwrap();
+        let got: Vec<(u64, u64)> = entries.iter().map(|e| (e.index.0, e.term.0)).collect();
+        assert_eq!(got, vec![(1, 1), (2, 1), (3, 2)]);
+    }
+
+    #[tokio::test]
+    async fn test_save_hard_state_round_trip() {
+        let temp_dir = TempDir::new().unwrap();
+        {
+            let storage = RaftStorage::open(temp_dir.path()).unwrap();
+            storage
+                .save_hard_state(Term::new(4), Some(&NodeId::new("node-2")))
+                .unwrap();
+        }
+        let storage = RaftStorage::open(temp_dir.path()).unwrap();
+        assert_eq!(storage.load_term().unwrap(), Some(Term::new(4)));
+        assert_eq!(
+            storage.load_voted_for().unwrap(),
+            Some(NodeId::new("node-2"))
+        );
+
+        storage.save_hard_state(Term::new(5), None).unwrap();
+        assert_eq!(storage.load_term().unwrap(), Some(Term::new(5)));
+        assert_eq!(storage.load_voted_for().unwrap(), None);
     }
 }
