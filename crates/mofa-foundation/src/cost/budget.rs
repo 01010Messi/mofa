@@ -8,14 +8,25 @@ use tokio::sync::RwLock;
 /// Usage tracked per day (cost, tokens, day_key)
 pub type AgentDailyUsage = (f64, u64, String);
 
-/// Per-agent budget enforcer. Thread-safe, keyed by agent_id.
+/// Session usage of one agent: session_id -> (cost, tokens)
+pub type AgentSessionUsage = HashMap<String, (f64, u64)>;
+
+/// Session id used by the agent-only methods ([`BudgetEnforcer::check_budget`],
+/// [`BudgetEnforcer::record_usage`]) that don't take a session id.
+pub const DEFAULT_SESSION_ID: &str = "";
+
+/// Per-agent budget enforcer. Thread-safe.
 ///
-/// Budget limits are defined by [`BudgetConfig`] (from `mofa-kernel`).
-/// This struct tracks live session/daily usage and enforces those limits.
+/// Budget limits are defined by [`BudgetConfig`] (from `mofa-kernel`) and set
+/// per agent. Session limits (`max_*_per_session`) are tracked per
+/// `(agent_id, session_id)`, so each session of an agent has its own session
+/// budget. Daily limits (`max_*_per_day`) are tracked per agent and count
+/// usage from all of its sessions.
 #[derive(Debug, Clone)]
 pub struct BudgetEnforcer {
     configs: Arc<RwLock<HashMap<String, BudgetConfig>>>,
-    session_usage: Arc<RwLock<HashMap<String, (f64, u64)>>>,
+    /// agent_id -> session usage of that agent
+    session_usage: Arc<RwLock<HashMap<String, AgentSessionUsage>>>,
     daily_usage: Arc<RwLock<HashMap<String, AgentDailyUsage>>>,
 }
 
@@ -37,7 +48,20 @@ impl BudgetEnforcer {
     }
 
     /// Check budget before an LLM call. Returns `Err(BudgetError)` if over limit.
+    ///
+    /// Uses the agent's default session; see [`Self::check_session_budget`].
     pub async fn check_budget(&self, agent_id: &str) -> Result<(), BudgetError> {
+        self.check_session_budget(agent_id, DEFAULT_SESSION_ID)
+            .await
+    }
+
+    /// Check the session limits of `session_id` and the agent's daily limits
+    /// before an LLM call. Returns `Err(BudgetError)` if over limit.
+    pub async fn check_session_budget(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+    ) -> Result<(), BudgetError> {
         let configs = self.configs.read().await;
         let config = match configs.get(agent_id) {
             Some(c) if c.has_limits() => c,
@@ -45,7 +69,7 @@ impl BudgetEnforcer {
         };
 
         let session = self.session_usage.read().await;
-        if let Some(&(cost, tokens)) = session.get(agent_id) {
+        if let Some(&(cost, tokens)) = session.get(agent_id).and_then(|s| s.get(session_id)) {
             if let Some(max) = config.max_cost_per_session
                 && cost >= max
             {
@@ -91,10 +115,29 @@ impl BudgetEnforcer {
     }
 
     /// Record usage after a successful LLM call.
+    ///
+    /// Uses the agent's default session; see [`Self::record_session_usage`].
     pub async fn record_usage(&self, agent_id: &str, cost: f64, tokens: u64) {
+        self.record_session_usage(agent_id, DEFAULT_SESSION_ID, cost, tokens)
+            .await;
+    }
+
+    /// Record usage for `session_id` after a successful LLM call. The usage
+    /// also counts towards the agent's daily totals.
+    pub async fn record_session_usage(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        cost: f64,
+        tokens: u64,
+    ) {
         {
             let mut session = self.session_usage.write().await;
-            let entry = session.entry(agent_id.to_string()).or_insert((0.0, 0));
+            let entry = session
+                .entry(agent_id.to_string())
+                .or_default()
+                .entry(session_id.to_string())
+                .or_insert((0.0, 0));
             entry.0 += cost;
             entry.1 += tokens;
         }
@@ -114,7 +157,45 @@ impl BudgetEnforcer {
         }
     }
 
+    /// Budget status of an agent. `session_cost` / `session_tokens` are the
+    /// totals of all of the agent's sessions since they were last reset.
     pub async fn get_status(&self, agent_id: &str) -> BudgetStatus {
+        let (session_cost, session_tokens) = self
+            .session_usage
+            .read()
+            .await
+            .get(agent_id)
+            .map(|sessions| {
+                sessions
+                    .values()
+                    .fold((0.0, 0), |(c, t), &(cost, tokens)| (c + cost, t + tokens))
+            })
+            .unwrap_or((0.0, 0));
+        self.build_status(agent_id, session_cost, session_tokens)
+            .await
+    }
+
+    /// Budget status of one session of an agent. Daily figures cover all of
+    /// the agent's sessions.
+    pub async fn get_session_status(&self, agent_id: &str, session_id: &str) -> BudgetStatus {
+        let (session_cost, session_tokens) = self
+            .session_usage
+            .read()
+            .await
+            .get(agent_id)
+            .and_then(|sessions| sessions.get(session_id))
+            .copied()
+            .unwrap_or((0.0, 0));
+        self.build_status(agent_id, session_cost, session_tokens)
+            .await
+    }
+
+    async fn build_status(
+        &self,
+        agent_id: &str,
+        session_cost: f64,
+        session_tokens: u64,
+    ) -> BudgetStatus {
         let config = self
             .configs
             .read()
@@ -122,13 +203,6 @@ impl BudgetEnforcer {
             .get(agent_id)
             .cloned()
             .unwrap_or_default();
-        let (session_cost, session_tokens) = self
-            .session_usage
-            .read()
-            .await
-            .get(agent_id)
-            .copied()
-            .unwrap_or((0.0, 0));
         let today = today_key();
         let (daily_cost, daily_tokens) = {
             let daily = self.daily_usage.read().await;
@@ -146,8 +220,20 @@ impl BudgetEnforcer {
         )
     }
 
+    /// Clear the session usage of all of the agent's sessions. Daily usage is kept.
     pub async fn reset_session(&self, agent_id: &str) {
         self.session_usage.write().await.remove(agent_id);
+    }
+
+    /// Clear the session usage of one session. Daily usage is kept.
+    pub async fn reset_session_usage(&self, agent_id: &str, session_id: &str) {
+        let mut session = self.session_usage.write().await;
+        if let Some(sessions) = session.get_mut(agent_id) {
+            sessions.remove(session_id);
+            if sessions.is_empty() {
+                session.remove(agent_id);
+            }
+        }
     }
 
     pub async fn reset_usage(&self, agent_id: &str) {
@@ -270,5 +356,106 @@ mod tests {
         assert!((status.session_cost - 4.75).abs() < 0.001);
         assert_eq!(status.session_tokens, 2800);
         assert!(!status.is_exceeded());
+    }
+
+    #[tokio::test]
+    async fn test_enforcer_sessions_have_separate_session_budgets() {
+        let enforcer = BudgetEnforcer::new();
+        enforcer
+            .set_budget(
+                "agent-1",
+                BudgetConfig::default()
+                    .with_max_tokens_per_session(1000)
+                    .unwrap(),
+            )
+            .await;
+        enforcer
+            .record_session_usage("agent-1", "session-a", 0.0, 1500)
+            .await;
+        assert!(
+            enforcer
+                .check_session_budget("agent-1", "session-a")
+                .await
+                .is_err()
+        );
+        assert!(
+            enforcer
+                .check_session_budget("agent-1", "session-b")
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            enforcer
+                .get_session_status("agent-1", "session-b")
+                .await
+                .session_tokens,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_enforcer_daily_budget_counts_all_sessions() {
+        let enforcer = BudgetEnforcer::new();
+        enforcer
+            .set_budget(
+                "agent-1",
+                BudgetConfig::default()
+                    .with_max_tokens_per_session(1000)
+                    .and_then(|c| c.with_max_tokens_per_day(1500))
+                    .unwrap(),
+            )
+            .await;
+        enforcer
+            .record_session_usage("agent-1", "session-a", 0.0, 800)
+            .await;
+        enforcer
+            .record_session_usage("agent-1", "session-b", 0.0, 800)
+            .await;
+        // Each session is under its session limit, but together they are over
+        // the daily limit, which also blocks a brand new session.
+        match enforcer.check_session_budget("agent-1", "session-c").await {
+            Err(BudgetError::DailyTokensExceeded { used, limit }) => {
+                assert_eq!(used, 1600);
+                assert_eq!(limit, 1500);
+            }
+            other => panic!("Expected DailyTokensExceeded, got: {:?}", other),
+        }
+        let status = enforcer.get_status("agent-1").await;
+        assert_eq!(status.session_tokens, 1600);
+        assert_eq!(status.daily_tokens, 1600);
+    }
+
+    #[tokio::test]
+    async fn test_enforcer_reset_one_session() {
+        let enforcer = BudgetEnforcer::new();
+        enforcer
+            .set_budget(
+                "agent-1",
+                BudgetConfig::default()
+                    .with_max_cost_per_session(10.0)
+                    .unwrap(),
+            )
+            .await;
+        enforcer
+            .record_session_usage("agent-1", "session-a", 11.0, 0)
+            .await;
+        enforcer
+            .record_session_usage("agent-1", "session-b", 11.0, 0)
+            .await;
+        enforcer.reset_session_usage("agent-1", "session-a").await;
+        assert!(
+            enforcer
+                .check_session_budget("agent-1", "session-a")
+                .await
+                .is_ok()
+        );
+        assert!(
+            enforcer
+                .check_session_budget("agent-1", "session-b")
+                .await
+                .is_err()
+        );
+        // Daily usage is not cleared by a session reset.
+        assert!((enforcer.get_status("agent-1").await.daily_cost - 22.0).abs() < 0.001);
     }
 }

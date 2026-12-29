@@ -1031,6 +1031,14 @@ impl LLMAgent {
                 session_id
             )));
         }
+        drop(sessions);
+
+        // Drop the removed session's session-budget usage. Daily usage is kept.
+        if let Some(ref enforcer) = self.budget_enforcer {
+            enforcer
+                .reset_session_usage(&self.config.agent_id, session_id)
+                .await;
+        }
 
         Ok(())
     }
@@ -1380,7 +1388,10 @@ impl LLMAgent {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
 
-            match enforcer.check_budget(&self.config.agent_id).await {
+            match enforcer
+                .check_session_budget(&self.config.agent_id, session_id)
+                .await
+            {
                 Ok(()) => {}
                 Err(budget_err) => {
                     let halt = self
@@ -1391,7 +1402,9 @@ impl LLMAgent {
                         .unwrap_or(true);
 
                     if halt {
-                        let status = enforcer.get_status(&self.config.agent_id).await;
+                        let status = enforcer
+                            .get_session_status(&self.config.agent_id, session_id)
+                            .await;
                         return Err(LLMError::Other(format!(
                             "Budget exceeded: {}. Session tokens used: {}, Daily tokens used: {}",
                             budget_err, status.session_tokens, status.daily_tokens,
@@ -1457,7 +1470,7 @@ impl LLMAgent {
                 .map(|m| u64::from(m.total_tokens))
                 .unwrap_or(0);
             enforcer
-                .record_usage(&self.config.agent_id, 0.0, total_tokens)
+                .record_session_usage(&self.config.agent_id, session_id, 0.0, total_tokens)
                 .await;
         }
 
@@ -1791,7 +1804,10 @@ impl LLMAgent {
                 self.budget_registered
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            match enforcer.check_budget(&self.config.agent_id).await {
+            match enforcer
+                .check_session_budget(&self.config.agent_id, session_id)
+                .await
+            {
                 Ok(()) => {}
                 Err(budget_err) => {
                     let halt = self
@@ -1877,6 +1893,7 @@ impl LLMAgent {
             event_handler,
             budget_enforcer,
             agent_id,
+            session_id.to_string(),
         );
 
         Ok(wrapped_stream)
@@ -1996,7 +2013,10 @@ impl LLMAgent {
                 self.budget_registered
                     .store(true, std::sync::atomic::Ordering::Release);
             }
-            match enforcer.check_budget(&self.config.agent_id).await {
+            match enforcer
+                .check_session_budget(&self.config.agent_id, session_id)
+                .await
+            {
                 Ok(()) => {}
                 Err(budget_err) => {
                     let halt = self
@@ -2077,6 +2097,7 @@ impl LLMAgent {
             event_handler,
             budget_enforcer,
             agent_id,
+            session_id.to_string(),
         );
 
         Ok((wrapped_stream, rx))
@@ -2120,6 +2141,7 @@ impl LLMAgent {
         event_handler: Option<Arc<Box<dyn LLMAgentEventHandler>>>,
         budget_enforcer: Option<Arc<crate::cost::BudgetEnforcer>>,
         agent_id: String,
+        session_id: String,
     ) -> TextStream {
         use super::types::LLMResponseMetadata;
 
@@ -2191,7 +2213,9 @@ impl LLMAgent {
                             .as_ref()
                             .map(|m| u64::from(m.total_tokens))
                             .unwrap_or(0);
-                        enforcer.record_usage(&agent_id, 0.0, total_tokens).await;
+                        enforcer
+                            .record_session_usage(&agent_id, &session_id, 0.0, total_tokens)
+                            .await;
                     }
 
                     if let Some(handler) = event_handler_clone {
@@ -2224,6 +2248,7 @@ impl LLMAgent {
         event_handler: Option<Arc<Box<dyn LLMAgentEventHandler>>>,
         budget_enforcer: Option<Arc<crate::cost::BudgetEnforcer>>,
         agent_id: String,
+        session_id: String,
     ) -> TextStream {
         use super::types::LLMResponseMetadata;
         use futures::StreamExt;
@@ -2300,7 +2325,9 @@ impl LLMAgent {
                             .as_ref()
                             .map(|m| u64::from(m.total_tokens))
                             .unwrap_or(0);
-                        enforcer.record_usage(&agent_id, 0.0, total_tokens).await;
+                        enforcer
+                            .record_session_usage(&agent_id, &session_id, 0.0, total_tokens)
+                            .await;
                     }
 
                     // 调用 after_chat 钩子（带元数据）
@@ -3986,5 +4013,112 @@ mod tests {
                 "single call should not exceed a 50k token budget"
             );
         }
+    }
+
+    struct UsageMockProvider;
+
+    #[async_trait]
+    impl LLMProvider for UsageMockProvider {
+        fn name(&self) -> &str {
+            "usage-mock"
+        }
+
+        fn default_model(&self) -> &str {
+            "mock-model"
+        }
+
+        async fn chat(&self, _request: ChatCompletionRequest) -> LLMResult<ChatCompletionResponse> {
+            Ok(ChatCompletionResponse {
+                id: "resp-1".to_string(),
+                object: "chat.completion".to_string(),
+                created: 1,
+                model: "mock-model".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: crate::llm::types::ChatMessage::assistant("ok"),
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: Some(crate::llm::types::Usage {
+                    prompt_tokens: 60,
+                    completion_tokens: 40,
+                    total_tokens: 100,
+                }),
+                system_fingerprint: None,
+            })
+        }
+    }
+
+    async fn agent_with_session_token_limit(id: &str, max_tokens: u64) -> LLMAgent {
+        use mofa_kernel::budget::BudgetConfig;
+        let budget_cfg = BudgetConfig::default()
+            .with_max_tokens_per_session(max_tokens)
+            .expect("valid budget");
+        let tbc = crate::llm::token_budget::TokenBudgetConfig {
+            budget: Some(budget_cfg),
+            ..Default::default()
+        };
+        LLMAgentBuilder::new()
+            .with_id(id)
+            .with_provider(Arc::new(UsageMockProvider))
+            .with_token_budget_config(tbc)
+            .expect("valid config")
+            .build_async()
+            .await
+    }
+
+    #[tokio::test]
+    async fn session_token_budget_is_tracked_per_session() {
+        let agent = agent_with_session_token_limit("agent-per-session", 150).await;
+
+        // Two calls of 100 tokens push the first session over its 150 limit.
+        let first = agent.current_session_id().await;
+        agent
+            .chat("one")
+            .await
+            .expect("first call is within budget");
+        agent
+            .chat("two")
+            .await
+            .expect("second call is within budget");
+        assert!(
+            agent.chat("three").await.is_err(),
+            "first session should be over its session budget"
+        );
+
+        // A new session starts with its own, empty session budget.
+        let second = agent.create_session().await;
+        assert_ne!(first, second);
+        agent.switch_session(&second).await.unwrap();
+        let result = agent.chat("hello").await;
+        assert!(
+            result.is_ok(),
+            "a new session must not inherit another session's usage: {:?}",
+            result
+        );
+
+        // The first session is still over its limit.
+        assert!(agent.chat_with_session(&first, "again").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn removing_a_session_clears_its_session_usage() {
+        let agent = agent_with_session_token_limit("agent-remove-session", 150).await;
+        let first = agent.current_session_id().await;
+        agent.chat("one").await.unwrap();
+        agent.chat("two").await.unwrap();
+
+        let second = agent.create_session().await;
+        agent.switch_session(&second).await.unwrap();
+        agent.remove_session(&first).await.unwrap();
+
+        // Re-creating a session with the old id must start from zero.
+        agent.create_session_with_id(first.clone()).await.unwrap();
+        let result = agent.chat_with_session(&first, "hello").await;
+        assert!(
+            result.is_ok(),
+            "usage of a removed session must not carry over: {:?}",
+            result
+        );
     }
 }
