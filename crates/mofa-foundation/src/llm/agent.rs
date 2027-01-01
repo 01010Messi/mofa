@@ -344,6 +344,59 @@ pub struct LLMAgent {
     /// Whether `set_budget` has been called on `budget_enforcer`.
     /// Used to defer the async call in the sync constructor path.
     budget_registered: Arc<std::sync::atomic::AtomicBool>,
+    /// Prices each response so `max_cost_*` budgets see what a call cost.
+    pricing_registry: mofa_kernel::pricing::SharedPricingRegistry,
+}
+
+/// The pricing registry an agent uses unless the builder sets another one.
+fn default_pricing_registry() -> mofa_kernel::pricing::SharedPricingRegistry {
+    static DEFAULT: std::sync::OnceLock<mofa_kernel::pricing::SharedPricingRegistry> =
+        std::sync::OnceLock::new();
+    DEFAULT
+        .get_or_init(|| Arc::new(crate::cost::InMemoryPricingRegistry::with_defaults()))
+        .clone()
+}
+
+/// Records the tokens and cost of one response with the agent's budget enforcer.
+#[derive(Clone)]
+struct UsageRecorder {
+    enforcer: Arc<crate::cost::BudgetEnforcer>,
+    pricing: mofa_kernel::pricing::SharedPricingRegistry,
+    agent_id: String,
+    provider: String,
+    default_model: String,
+}
+
+impl UsageRecorder {
+    /// Cost of one response in USD. 0.0 when the model has no known price.
+    fn cost(&self, metadata: &super::types::LLMResponseMetadata) -> f64 {
+        let model = if metadata.model.is_empty() {
+            self.default_model.as_str()
+        } else {
+            metadata.model.as_str()
+        };
+        match self.pricing.get_pricing(&self.provider, model) {
+            Some(pricing) => {
+                pricing.calculate_cost(metadata.prompt_tokens, metadata.completion_tokens)
+            }
+            None => {
+                tracing::debug!(
+                    provider = %self.provider,
+                    model,
+                    "no price for model, recording its cost as 0"
+                );
+                0.0
+            }
+        }
+    }
+
+    async fn record(&self, metadata: Option<&super::types::LLMResponseMetadata>) {
+        let tokens = metadata.map(|m| u64::from(m.total_tokens)).unwrap_or(0);
+        let cost = metadata.map(|m| self.cost(m)).unwrap_or(0.0);
+        self.enforcer
+            .record_usage(&self.agent_id, cost, tokens)
+            .await;
+    }
 }
 
 /// LLM Agent 事件处理器
@@ -554,6 +607,7 @@ impl LLMAgent {
             persistence_agent_id: None,
             budget_enforcer,
             budget_registered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            pricing_registry: default_pricing_registry(),
         }
     }
 
@@ -833,6 +887,7 @@ impl LLMAgent {
             persistence_agent_id,
             budget_enforcer,
             budget_registered,
+            pricing_registry: default_pricing_registry(),
         }
     }
 
@@ -840,6 +895,17 @@ impl LLMAgent {
     /// Get configuration
     pub fn config(&self) -> &LLMAgentConfig {
         &self.config
+    }
+
+    /// Usage recorder for this agent, when it has a budget to enforce.
+    fn usage_recorder(&self) -> Option<UsageRecorder> {
+        Some(UsageRecorder {
+            enforcer: self.budget_enforcer.clone()?,
+            pricing: self.pricing_registry.clone(),
+            agent_id: self.config.agent_id.clone(),
+            provider: self.provider.name().to_string(),
+            default_model: self.provider.default_model().to_string(),
+        })
     }
 
     /// 获取 LLM Client
@@ -1450,14 +1516,10 @@ impl LLMAgent {
             }
         };
 
-        // ---- Record token usage ----
-        if let Some(ref enforcer) = self.budget_enforcer {
-            let total_tokens = session_guard
-                .last_response_metadata()
-                .map(|m| u64::from(m.total_tokens))
-                .unwrap_or(0);
-            enforcer
-                .record_usage(&self.config.agent_id, 0.0, total_tokens)
+        // ---- Record token usage and cost ----
+        if let Some(recorder) = self.usage_recorder() {
+            recorder
+                .record(session_guard.last_response_metadata())
                 .await;
         }
 
@@ -1869,14 +1931,12 @@ impl LLMAgent {
         // 创建一个包装流，在完成时更新历史、记录用量并调用事件处理
         // Create a wrapped stream to update history, record usage, and call events on completion
         let event_handler = self.event_handler.clone().map(Arc::new);
-        let budget_enforcer = self.budget_enforcer.clone();
-        let agent_id = self.config.agent_id.clone();
+        let usage_recorder = self.usage_recorder();
         let wrapped_stream = Self::create_history_updating_stream(
             chunk_stream,
             session,
             event_handler,
-            budget_enforcer,
-            agent_id,
+            usage_recorder,
         );
 
         Ok(wrapped_stream)
@@ -2068,15 +2128,13 @@ impl LLMAgent {
         // 创建收集完整响应的流（含用量记录）
         // Create a stream that collects the full response (with usage recording)
         let event_handler = self.event_handler.clone().map(Arc::new);
-        let budget_enforcer = self.budget_enforcer.clone();
-        let agent_id = self.config.agent_id.clone();
+        let usage_recorder = self.usage_recorder();
         let wrapped_stream = Self::create_collecting_stream(
             chunk_stream,
             session,
             tx,
             event_handler,
-            budget_enforcer,
-            agent_id,
+            usage_recorder,
         );
 
         Ok((wrapped_stream, rx))
@@ -2118,8 +2176,7 @@ impl LLMAgent {
         chunk_stream: ChatStream,
         session: Arc<RwLock<ChatSession>>,
         event_handler: Option<Arc<Box<dyn LLMAgentEventHandler>>>,
-        budget_enforcer: Option<Arc<crate::cost::BudgetEnforcer>>,
-        agent_id: String,
+        usage_recorder: Option<UsageRecorder>,
     ) -> TextStream {
         use super::types::LLMResponseMetadata;
 
@@ -2185,13 +2242,9 @@ impl LLMAgent {
                         );
                     }
 
-                    // Record token usage for budget enforcement
-                    if let Some(ref enforcer) = budget_enforcer {
-                        let total_tokens = metadata
-                            .as_ref()
-                            .map(|m| u64::from(m.total_tokens))
-                            .unwrap_or(0);
-                        enforcer.record_usage(&agent_id, 0.0, total_tokens).await;
+                    // Record token usage and cost for budget enforcement
+                    if let Some(ref recorder) = usage_recorder {
+                        recorder.record(metadata.as_ref()).await;
                     }
 
                     if let Some(handler) = event_handler_clone {
@@ -2222,8 +2275,7 @@ impl LLMAgent {
         session: Arc<RwLock<ChatSession>>,
         tx: tokio::sync::oneshot::Sender<String>,
         event_handler: Option<Arc<Box<dyn LLMAgentEventHandler>>>,
-        budget_enforcer: Option<Arc<crate::cost::BudgetEnforcer>>,
-        agent_id: String,
+        usage_recorder: Option<UsageRecorder>,
     ) -> TextStream {
         use super::types::LLMResponseMetadata;
         use futures::StreamExt;
@@ -2294,13 +2346,9 @@ impl LLMAgent {
                         );
                     }
 
-                    // Record token usage for budget enforcement
-                    if let Some(ref enforcer) = budget_enforcer {
-                        let total_tokens = metadata
-                            .as_ref()
-                            .map(|m| u64::from(m.total_tokens))
-                            .unwrap_or(0);
-                        enforcer.record_usage(&agent_id, 0.0, total_tokens).await;
+                    // Record token usage and cost for budget enforcement
+                    if let Some(ref recorder) = usage_recorder {
+                        recorder.record(metadata.as_ref()).await;
                     }
 
                     // 调用 after_chat 钩子（带元数据）
@@ -2364,6 +2412,8 @@ pub struct LLMAgentBuilder {
     persistence_agent_id: Option<uuid::Uuid>,
     /// Token-budget configuration for auto-summarization and graceful halt.
     token_budget_config: Option<crate::llm::token_budget::TokenBudgetConfig>,
+    /// Pricing used to work out the cost of each call for cost budgets.
+    pricing_registry: Option<mofa_kernel::pricing::SharedPricingRegistry>,
 }
 
 impl Default for LLMAgentBuilder {
@@ -2399,6 +2449,7 @@ impl LLMAgentBuilder {
             persistence_tenant_id: None,
             persistence_agent_id: None,
             token_budget_config: None,
+            pricing_registry: None,
         }
     }
 
@@ -2694,6 +2745,19 @@ impl LLMAgentBuilder {
         Ok(self)
     }
 
+    /// Set the pricing used to work out the cost of each call for
+    /// `max_cost_per_session` and `max_cost_per_day`.
+    ///
+    /// Defaults to [`InMemoryPricingRegistry::with_defaults`](crate::cost::InMemoryPricingRegistry::with_defaults).
+    /// Models with no price are recorded at a cost of 0.
+    pub fn with_pricing_registry(
+        mut self,
+        registry: mofa_kernel::pricing::SharedPricingRegistry,
+    ) -> Self {
+        self.pricing_registry = Some(registry);
+        self
+    }
+
     /// 从环境变量创建基础配置
     /// Create basic configuration from environment variables
     ///
@@ -2772,6 +2836,9 @@ impl LLMAgentBuilder {
         };
 
         let mut agent = LLMAgent::with_initial_session(config, provider, self.session_id);
+        if let Some(registry) = self.pricing_registry {
+            agent.pricing_registry = registry;
+        }
 
         // 设置Prompt模板插件
         // Set Prompt template plugin
@@ -2842,6 +2909,9 @@ impl LLMAgentBuilder {
         };
 
         let mut agent = LLMAgent::with_initial_session(config, provider, self.session_id);
+        if let Some(registry) = self.pricing_registry {
+            agent.pricing_registry = registry;
+        }
 
         if let Some(executor) = self.tool_executor {
             agent.set_tools(self.tools, executor);
@@ -2963,6 +3033,9 @@ impl LLMAgentBuilder {
             self.persistence_agent_id,
         )
         .await;
+        if let Some(registry) = self.pricing_registry {
+            agent.pricing_registry = registry;
+        }
 
         // 设置Prompt模板插件
         // Set Prompt template plugin
@@ -3986,5 +4059,158 @@ mod tests {
                 "single call should not exceed a 50k token budget"
             );
         }
+    }
+
+    /// Reports gpt-4o with 1,000 prompt and 1,000 completion tokens on every call.
+    /// At list price that is $0.0025 + $0.0100 = $0.0125 per call.
+    struct PricedProvider;
+
+    fn priced_usage() -> crate::llm::types::Usage {
+        crate::llm::types::Usage {
+            prompt_tokens: 1_000,
+            completion_tokens: 1_000,
+            total_tokens: 2_000,
+        }
+    }
+
+    #[async_trait]
+    impl LLMProvider for PricedProvider {
+        fn name(&self) -> &str {
+            "openai"
+        }
+
+        fn default_model(&self) -> &str {
+            "gpt-4o"
+        }
+
+        async fn chat(&self, _request: ChatCompletionRequest) -> LLMResult<ChatCompletionResponse> {
+            Ok(ChatCompletionResponse {
+                id: "resp-priced".to_string(),
+                object: "chat.completion".to_string(),
+                created: 1,
+                model: "gpt-4o".to_string(),
+                choices: vec![Choice {
+                    index: 0,
+                    message: crate::llm::types::ChatMessage::assistant("ok"),
+                    finish_reason: None,
+                    logprobs: None,
+                }],
+                usage: Some(priced_usage()),
+                system_fingerprint: None,
+            })
+        }
+
+        async fn chat_stream(&self, _request: ChatCompletionRequest) -> LLMResult<ChatStream> {
+            use crate::llm::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta, FinishReason};
+            let chunk = |content: Option<&str>, done: bool| ChatCompletionChunk {
+                id: "chunk-priced".to_string(),
+                object: "chat.completion.chunk".to_string(),
+                created: 1,
+                model: "gpt-4o".to_string(),
+                choices: vec![ChunkChoice {
+                    index: 0,
+                    delta: ChunkDelta {
+                        role: None,
+                        content: content.map(str::to_string),
+                        tool_calls: None,
+                    },
+                    finish_reason: done.then_some(FinishReason::Stop),
+                }],
+                usage: done.then(priced_usage),
+            };
+            let chunks = vec![Ok(chunk(Some("ok"), false)), Ok(chunk(None, true))];
+            Ok(Box::pin(futures::stream::iter(chunks)))
+        }
+    }
+
+    fn cost_budget_agent(agent_id: &str, max_cost_per_session: f64) -> LLMAgentBuilder {
+        use mofa_kernel::budget::BudgetConfig;
+        let tbc = crate::llm::token_budget::TokenBudgetConfig {
+            budget: Some(
+                BudgetConfig::default()
+                    .with_max_cost_per_session(max_cost_per_session)
+                    .expect("valid budget"),
+            ),
+            ..Default::default()
+        };
+        LLMAgentBuilder::new()
+            .with_id(agent_id)
+            .with_provider(Arc::new(PricedProvider))
+            .with_token_budget_config(tbc)
+            .expect("valid config")
+    }
+
+    #[tokio::test]
+    async fn chat_records_the_priced_cost_and_enforces_the_cost_budget() {
+        let agent = cost_budget_agent("agent-cost-chat", 0.01)
+            .build_async()
+            .await;
+
+        agent
+            .chat("hello")
+            .await
+            .expect("first call is under budget");
+
+        let enforcer = agent.budget_enforcer.as_ref().expect("budget enforcer");
+        let status = enforcer.get_status("agent-cost-chat").await;
+        assert!(
+            (status.session_cost - 0.0125).abs() < 1e-9,
+            "expected $0.0125 for one gpt-4o call, got {}",
+            status.session_cost
+        );
+
+        let err = agent
+            .chat("hello again")
+            .await
+            .expect_err("second call should be stopped by the $0.01 session budget");
+        assert!(err.to_string().contains("Budget exceeded"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn streaming_records_the_priced_cost() {
+        use futures::StreamExt;
+
+        let agent = cost_budget_agent("agent-cost-stream", 1.0)
+            .build_async()
+            .await;
+
+        let stream = agent.chat_stream("hello").await.expect("stream starts");
+        let _: Vec<_> = stream.collect().await;
+
+        let (stream, _full) = agent
+            .chat_stream_with_full("hello")
+            .await
+            .expect("stream starts");
+        let _: Vec<_> = stream.collect().await;
+
+        let enforcer = agent.budget_enforcer.as_ref().expect("budget enforcer");
+        let status = enforcer.get_status("agent-cost-stream").await;
+        assert_eq!(status.session_tokens, 4_000);
+        assert!(
+            (status.session_cost - 0.025).abs() < 1e-9,
+            "expected $0.025 for two streamed gpt-4o calls, got {}",
+            status.session_cost
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_pricing_registry_is_used_for_the_cost() {
+        use mofa_kernel::pricing::ModelPricing;
+
+        let mut registry = crate::cost::InMemoryPricingRegistry::empty();
+        registry.set_pricing("openai", "gpt-4o", ModelPricing::new(0.001, 0.002));
+        let agent = cost_budget_agent("agent-cost-custom", 1.0)
+            .with_pricing_registry(Arc::new(registry))
+            .build();
+
+        agent.chat("hello").await.expect("chat succeeds");
+
+        let enforcer = agent.budget_enforcer.as_ref().expect("budget enforcer");
+        let status = enforcer.get_status("agent-cost-custom").await;
+        assert!(
+            (status.session_cost - 0.003).abs() < 1e-9,
+            "expected $0.003 with the custom prices, got {}",
+            status.session_cost
+        );
     }
 }
